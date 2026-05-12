@@ -1,0 +1,12 @@
+{
+  "name": "secure-serverless-galleria",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A secure serverless photo gallery on AWS with Cognito-approved access and Rekognition-generated captions.",
+  "scripts": {
+    "build": "sam build --use-container",
+    "deploy": "sam deploy --guided",
+    "lint": "echo 'no linter configured'"
+  },
+  "license": "MIT"
+}

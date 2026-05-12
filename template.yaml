@@ -1,0 +1,361 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Secure Serverless Galleria - Private photo gallery with captions and approved-user access only.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: secure-galleria
+    Description: Prefix used for resource names.
+  AdminEmail:
+    Type: String
+    Description: Email of the initial administrator (added to Cognito 'admins' group).
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: CORS allowed origin for the gallery web client. Use the CloudFront/S3 URL after first deploy.
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 512
+    Architectures: [arm64]
+    Tracing: Active
+    Environment:
+      Variables:
+        PHOTO_TABLE: !Ref PhotoTable
+        ORIGINALS_BUCKET: !Sub '${ProjectName}-originals-${AWS::AccountId}-${AWS::Region}'
+        THUMBNAILS_BUCKET: !Sub '${ProjectName}-thumbnails-${AWS::AccountId}-${AWS::Region}'
+        SIGNED_URL_TTL: '300'
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+Resources:
+  # ---------------- Storage ----------------
+  OriginalsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ProcessImageS3InvokePermission
+    Properties:
+      BucketName: !Sub '${ProjectName}-originals-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: [!Ref AllowedOrigin]
+            AllowedMethods: [PUT, POST, GET, HEAD]
+            AllowedHeaders: ['*']
+            ExposedHeaders: [ETag]
+            MaxAge: 3000
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ProcessImageFunction.Arn
+
+  ThumbnailsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-thumbnails-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  PhotoTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-photos'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: photoId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: uploadedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: photoId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: status-uploadedAt-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: uploadedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  # ---------------- Auth (Cognito) ----------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${ProjectName}-user-pool'
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+          TemporaryPasswordValidityDays: 3
+      MfaConfiguration: 'OPTIONAL'
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: false
+          AttributeDataType: String
+      LambdaConfig:
+        PreSignUp: !GetAtt PreSignUpFunction.Arn
+        PostConfirmation: !GetAtt PostConfirmationFunction.Arn
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${ProjectName}-web-client'
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      SupportedIdentityProviders: [COGNITO]
+
+  ApprovedViewersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: viewers
+      Description: Approved users who can view the gallery.
+      UserPoolId: !Ref UserPool
+      Precedence: 10
+
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admins
+      Description: Administrators who can upload and approve viewers.
+      UserPoolId: !Ref UserPool
+      Precedence: 1
+
+  # Cognito trigger permissions
+  PreSignUpInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt PreSignUpFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  PostConfirmationInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt PostConfirmationFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  # ---------------- API Gateway ----------------
+  GalleryApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub '${ProjectName}-api'
+      StageName: v1
+      TracingEnabled: true
+      MethodSettings:
+        - LoggingLevel: INFO
+          ResourcePath: '/*'
+          HttpMethod: '*'
+      Cors:
+        AllowMethods: "'GET,POST,PUT,OPTIONS'"
+        AllowHeaders: "'Authorization,Content-Type'"
+        AllowOrigin: !Sub "'${AllowedOrigin}'"
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+            Identity:
+              Header: Authorization
+
+  # ---------------- Lambda Functions ----------------
+  PreSignUpFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-pre-signup'
+      CodeUri: src/functions/preSignUp/
+      Handler: index.handler
+
+  PostConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-post-confirmation'
+      CodeUri: src/functions/postConfirmation/
+      Handler: index.handler
+      Environment:
+        Variables:
+          ADMIN_EMAIL: !Ref AdminEmail
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminAddUserToGroup
+                - cognito-idp:AdminDisableUser
+              Resource: !GetAtt UserPool.Arn
+
+  ProcessImageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-process-image'
+      CodeUri: src/functions/processImage/
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 1536
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Sub '${ProjectName}-originals-${AWS::AccountId}-${AWS::Region}'
+        - S3WritePolicy:
+            BucketName: !Sub '${ProjectName}-thumbnails-${AWS::AccountId}-${AWS::Region}'
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PhotoTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - rekognition:DetectLabels
+              Resource: '*'
+
+  ProcessImageS3InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt ProcessImageFunction.Arn
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${ProjectName}-originals-${AWS::AccountId}-${AWS::Region}'
+
+  ListGalleryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-list-gallery'
+      CodeUri: src/functions/listGallery/
+      Handler: index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref PhotoTable
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource:
+                - !Sub 'arn:aws:s3:::${ProjectName}-thumbnails-${AWS::AccountId}-${AWS::Region}/*'
+                - !Sub 'arn:aws:s3:::${ProjectName}-originals-${AWS::AccountId}-${AWS::Region}/*'
+      Events:
+        ListPhotos:
+          Type: Api
+          Properties:
+            RestApiId: !Ref GalleryApi
+            Path: /photos
+            Method: GET
+
+  GetPhotoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-get-photo'
+      CodeUri: src/functions/getPhoto/
+      Handler: index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref PhotoTable
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource:
+                - !Sub 'arn:aws:s3:::${ProjectName}-originals-${AWS::AccountId}-${AWS::Region}/*'
+                - !Sub 'arn:aws:s3:::${ProjectName}-thumbnails-${AWS::AccountId}-${AWS::Region}/*'
+      Events:
+        GetPhoto:
+          Type: Api
+          Properties:
+            RestApiId: !Ref GalleryApi
+            Path: /photos/{photoId}
+            Method: GET
+
+  GetUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-get-upload-url'
+      CodeUri: src/functions/getUploadUrl/
+      Handler: index.handler
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Sub '${ProjectName}-originals-${AWS::AccountId}-${AWS::Region}'
+      Events:
+        GetUploadUrl:
+          Type: Api
+          Properties:
+            RestApiId: !Ref GalleryApi
+            Path: /uploads
+            Method: POST
+
+  UpdateCaptionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-update-caption'
+      CodeUri: src/functions/updateCaption/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PhotoTable
+      Events:
+        UpdateCaption:
+          Type: Api
+          Properties:
+            RestApiId: !Ref GalleryApi
+            Path: /photos/{photoId}/caption
+            Method: PUT
+
+Outputs:
+  ApiEndpoint:
+    Description: Base URL for the gallery API.
+    Value: !Sub 'https://${GalleryApi}.execute-api.${AWS::Region}.amazonaws.com/v1'
+  UserPoolId:
+    Description: Cognito User Pool ID.
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito App Client ID used by the web frontend.
+    Value: !Ref UserPoolClient
+  OriginalsBucketName:
+    Value: !Ref OriginalsBucket
+  ThumbnailsBucketName:
+    Value: !Ref ThumbnailsBucket
+  AdminEmail:
+    Description: Email that will be auto-promoted to admins on first sign-up.
+    Value: !Ref AdminEmail

@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self' https://*.amazonaws.com https://cognito-idp.*.amazonaws.com;
+                 img-src 'self' https://*.s3.amazonaws.com https://*.s3.*.amazonaws.com data:;
+                 script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net;
+                 style-src 'self' 'unsafe-inline';
+                 connect-src 'self' https://*.amazonaws.com https://*.execute-api.*.amazonaws.com;" />
+  <title>Secure Galleria</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <header>
+    <h1>Secure Galleria</h1>
+    <nav>
+      <span id="userEmail"></span>
+      <button id="uploadBtn" hidden>Upload</button>
+      <button id="logoutBtn" hidden>Sign out</button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="authView">
+      <div class="card">
+        <h2 id="authTitle">Sign in</h2>
+        <form id="authForm">
+          <label>Email <input type="email" id="email" required autocomplete="email" /></label>
+          <label>Password <input type="password" id="password" required autocomplete="current-password" /></label>
+          <div id="mfaWrap" hidden>
+            <label>MFA code <input type="text" inputmode="numeric" pattern="[0-9]*" id="mfaCode" /></label>
+          </div>
+          <div class="row">
+            <button type="submit" id="authSubmit">Sign in</button>
+            <button type="button" id="toggleAuth" class="link">Need an account? Sign up</button>
+          </div>
+        </form>
+        <p id="authMsg" class="msg"></p>
+      </div>
+    </section>
+
+    <section id="galleryView" hidden>
+      <div id="status" class="msg"></div>
+      <div id="grid" class="grid"></div>
+    </section>
+
+    <section id="uploadView" hidden>
+      <div class="card">
+        <h2>Upload a photo</h2>
+        <form id="uploadForm">
+          <label>File <input type="file" id="file" accept="image/*" required /></label>
+          <button type="submit">Upload</button>
+          <button type="button" id="uploadCancel" class="link">Cancel</button>
+        </form>
+        <p id="uploadMsg" class="msg"></p>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="photoDialog">
+    <button id="closeDialog" class="close">&times;</button>
+    <img id="dialogImg" alt="" />
+    <h3 id="dialogCaption"></h3>
+    <p id="dialogLabels" class="labels"></p>
+    <p id="dialogDesc"></p>
+    <div id="adminEdit" hidden>
+      <form id="captionForm">
+        <label>Caption <input type="text" id="editCaption" maxlength="200" /></label>
+        <label>Description <textarea id="editDescription" maxlength="2000"></textarea></label>
+        <button type="submit">Save</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="https://cdn.jsdelivr.net/npm/amazon-cognito-identity-js@6.3.12/dist/amazon-cognito-identity.min.js"></script>
+  <script src="js/config.js"></script>
+  <script src="js/auth.js"></script>
+  <script src="js/gallery.js"></script>
+  <script src="js/upload.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

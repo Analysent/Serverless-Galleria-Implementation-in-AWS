@@ -17,6 +17,9 @@ this implementation adds two things the original does not have:
 
 ## Architecture
 
+<img width="2752" height="1536" alt="image" src="https://github.com/user-attachments/assets/a182884f-5d9c-4b00-96b5-c75bfe48b8b0" />
+
+
 ```
                     ┌─────────────┐
                     │  Browser    │
